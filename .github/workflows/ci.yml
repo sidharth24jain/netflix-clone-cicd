@@ -1,0 +1,74 @@
+name: CI
+
+# Runs on every PR into main, and on direct pushes to main.
+# This workflow never touches AWS — it only proves the code is buildable.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# If you push twice quickly, cancel the older run instead of paying for both.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Type-check and build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: yarn
+
+      # --frozen-lockfile is the CI equivalent of `npm ci`: it refuses to
+      # silently update yarn.lock, so CI builds what the lockfile says.
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      # `yarn build` is `tsc && vite build`, so this stage is our type-check
+      # gate as well as our build. If tsc errors, the job fails here.
+      - name: Build
+        run: yarn build
+        env:
+          VITE_APP_API_ENDPOINT_URL: https://api.themoviedb.org/3
+          VITE_APP_TMDB_V3_API_KEY: ${{ secrets.TMDB_V3_API_KEY }}
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  docker:
+    name: Validate container build
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # push: false — on a PR we only prove the image builds.
+      # Pushing to a registry belongs in the deploy workflow.
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          build-args: |
+            TMDB_V3_API_KEY=${{ secrets.TMDB_V3_API_KEY }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

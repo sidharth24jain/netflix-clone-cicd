@@ -1,0 +1,117 @@
+name: Deploy
+
+# Only main deploys. Pull requests are gated by ci.yml and never touch AWS.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:   # lets you redeploy current main without a new commit
+
+# Queue deploys rather than cancelling them. A cancelled deploy can leave S3
+# half-synced. (ci.yml uses cancel-in-progress: true - different goal there.)
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1
+  S3_BUCKET: netflix-clone-cicd-sidharth24jain
+
+permissions:
+  contents: read
+  id-token: write   # REQUIRED for OIDC. Without it, AWS auth fails.
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: yarn
+
+      - run: yarn install --frozen-lockfile
+
+      - name: Build
+        run: yarn build
+        env:
+          VITE_APP_API_ENDPOINT_URL: https://api.themoviedb.org/3
+          VITE_APP_TMDB_V3_API_KEY: ${{ secrets.TMDB_V3_API_KEY }}
+
+      # Fail here rather than silently syncing an empty directory to S3.
+      - name: Verify build output
+        run: |
+          test -f dist/index.html || { echo "dist/index.html missing"; exit 1; }
+          test -d dist/assets    || { echo "dist/assets missing";    exit 1; }
+          echo "Build output:"
+          ls -la dist/
+          du -sh dist/
+
+      # Built once here. The deploy job downloads this exact artifact rather
+      # than rebuilding, so the bytes that were tested are the bytes shipped.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+
+  deploy:
+    name: Deploy to S3
+    runs-on: ubuntu-latest
+    needs: build
+    # Pauses for approval (required reviewer). Also makes GitHub issue an OIDC
+    # token whose sub claim is repo:OWNER/REPO:environment:production, which is
+    # exactly what the IAM trust policy matches on.
+    environment:
+      name: production
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ github.sha }}
+          path: dist
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::612062119610:role/github-actions-netflix-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Should print assumed-role/github-actions-netflix-deploy/... - proof the
+      # whole OIDC chain worked with no static credentials anywhere.
+      - name: Confirm identity
+        run: aws sts get-caller-identity
+
+      # Hashed filenames are immutable, so cache them for a year. Uploaded
+      # FIRST so index.html never references an asset that isn't there yet.
+      - name: Upload hashed assets
+        run: |
+          aws s3 sync dist/ "s3://${S3_BUCKET}/" \
+            --exclude "index.html" \
+            --cache-control "public,max-age=31536000,immutable" \
+            --delete
+
+      # index.html must never be cached, or browsers keep loading stale bundle
+      # references after a deploy. Uploaded LAST.
+      - name: Upload index.html
+        run: |
+          aws s3 cp dist/index.html "s3://${S3_BUCKET}/index.html" \
+            --cache-control "no-cache,no-store,must-revalidate" \
+            --content-type "text/html"
+
+      - name: List deployed objects
+        run: aws s3 ls "s3://${S3_BUCKET}/" --recursive --human-readable --summarize
+
+  # ---------------------------------------------------------------------
+  # TODO once the CloudFront support case is approved:
+  #   1. Create distribution: OAC, private bucket origin, root object
+  #      index.html
+  #   2. Error pages: 403 -> /index.html -> 200, and 404 -> /index.html -> 200
+  #   3. Add the CloudFront statement back into the role's inline policy
+  #   4. Add CLOUDFRONT_DISTRIBUTION_ID under env: and append to deploy:
+  #        - aws cloudfront create-invalidation --paths "/" "/index.html"
+  #        - resolve DomainName via get-distribution
+  #        - smoke test: curl root and a deep link, fail on non-200
+  # ---------------------------------------------------------------------

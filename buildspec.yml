@@ -1,0 +1,40 @@
+version: 0.2
+
+env:
+  variables:
+    VITE_APP_API_ENDPOINT_URL: "https://api.themoviedb.org/3"
+  parameter-store:
+    VITE_APP_TMDB_V3_API_KEY: "/netflix-clone/tmdb-api-key"
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 20
+    commands:
+      - node --version
+      - yarn --version
+
+  pre_build:
+    commands:
+      - yarn install --frozen-lockfile
+
+  build:
+    commands:
+      - yarn build
+
+  post_build:
+    commands:
+      - test -f dist/index.html || (echo "dist/index.html missing" && exit 1)
+      - test -d dist/assets || (echo "dist/assets missing" && exit 1)
+      - ls -la dist/
+      - du -sh dist/
+
+artifacts:
+  files:
+    - '**/*'
+  base-directory: dist
+  name: netflix-clone-build
+
+cache:
+  paths:
+    - 'node_modules/**/*'
